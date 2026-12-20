@@ -13,7 +13,7 @@ Spacedive is a real-time AI voice agent for macOS. Tell it what you want and it 
 - **You stay in charge.** Move the mouse or press Esc and it stops.
 - **Yours.** No account with us and no server in between. The key stays in your Keychain.
 
-[**Download for Mac**](https://github.com/abuzar0013/spacedive/releases/latest) · [Build from source](#build-from-source) · [Compared with Skydive](#spacedive-and-openai-skydive)
+[**Download for Mac**](https://github.com/rezhman/spacedive/releases/latest) · [Build from source](#build-from-source) · [Compared with Skydive](#spacedive-and-openai-skydive)
 
 ## Try saying
 
@@ -28,7 +28,7 @@ Spacedive is a real-time AI voice agent for macOS. Tell it what you want and it 
 
 Needs macOS 14 or later, on Apple Silicon or Intel.
 
-1. Get the `.dmg` from the [latest release](https://github.com/abuzar0013/spacedive/releases/latest), open it and drag Spacedive onto Applications.
+1. Get the `.dmg` from the [latest release](https://github.com/rezhman/spacedive/releases/latest), open it and drag Spacedive onto Applications.
 2. Open Spacedive. macOS blocks it the first time, because the app isn't notarized by Apple.
 3. Go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. On macOS 14, Control-click the app and choose **Open** instead.
 
