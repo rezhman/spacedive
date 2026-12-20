@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import os
 
-/// Ties the pieces together: mic and screen to Gemini, Gemini's voice and tool calls to the Mac.
+/// Routes speech, screenshots, captions and tool calls for the active provider.
 @MainActor
 final class Agent: ObservableObject {
     enum Phase: Equatable {
@@ -31,6 +31,9 @@ final class Agent: ObservableObject {
 
     private let log = Logger(subsystem: "com.spacedive.app", category: "agent")
     private let overlay = Overlay()
+    private let cloud = CloudIndicator()
+    private var pausedByUser = false
+    private var liveReplyPending = false
     private let audio = AudioIO()
     private let wake = WakeListener()
     private lazy var toolbox = Toolbox(overlay: overlay)
@@ -45,8 +48,6 @@ final class Agent: ObservableObject {
     private var reconnectWhenIdle = false
     private var activity: NSObjectProtocol?
     private var hangUpAfterReply = false
-    private var introduceVoice = false
-    private var voiceIsNew = false
     /// What the current connection answers with.
     private var output = OutputModality.audio
     /// Set once Gemini turns TEXT down, so it is asked only once per launch.
@@ -63,7 +64,25 @@ final class Agent: ObservableObject {
     private var halt = Halt()
     private var takeover = Takeover()
 
+    @Published private(set) var holdToTalk = Settings.holdToTalk
+    @Published private(set) var recording = false
+    private var talkKey: HotKey?
+    private var held: HeldCapture?
+    private var releaseWatch: Task<Void, Never>?
+    private var idleClock: Timer?
+    private var lastBusySound = -Double.infinity
+    private var busy: Bool {
+        worker != nil || taskRunning || !queue.isEmpty || typedText != nil || (client?.planner?.stage ?? .idle) != .idle
+    }
+
     private var gate = MicGate()
+    private var speechConfirmed = false
+    private var micMonitor: Task<Void, Never>?
+    private var lastChunkAt = 0.0
+    @Published private(set) var micLevel: Float = 0
+    @Published private(set) var micStatus = "Starting mic…"
+    private var missingAudio = false
+    private var lastSignalAt = 0.0
     /// Mic audio waiting for the connection to come up.
     private var pending: [MicGate.Action] = []
     private var capturing = false
@@ -95,7 +114,7 @@ final class Agent: ObservableObject {
                 guard let self else { return }
                 if self.isWaiting { return self.waitForWakeWord() }
                 guard self.phase == .ready || self.phase == .connecting else { return }
-                if !self.quiet { self.startMic() }
+                if !self.quiet && !self.holdToTalk { self.startMic() }
                 self.connect()
             }
         }
@@ -105,18 +124,147 @@ final class Agent: ObservableObject {
 
     /// Starts a call. `announce` says so under the cursor once it is up, for the first run.
     func start(announce: Bool = false) {
-        guard Settings.apiKey != nil else { return }
+        guard Settings.configured else { return }
         stop()
+        pausedByUser = false
         announceReady = announce
         watchUser()
-        startMic()
+        if !holdToTalk { startMic() }
         stayAwake()
         failedAttempts = 0
         connect()
     }
 
+    func setHoldToTalk(_ enabled: Bool) {
+        guard enabled != holdToTalk else { return }
+        resetInput()
+        pausedByUser = false
+        holdToTalk = enabled
+        Settings.holdToTalk = enabled
+        if isWaiting { waitForWakeWord() }
+        if isOnCall && !quiet {
+            if enabled { configureShortcut() } else { startMic() }
+        }
+        updateMood()
+    }
+
+    private func configureShortcut() {
+        guard holdToTalk, !quiet, phase == .ready, talkKey == nil else { return }
+        talkKey = HotKey.talk { [weak self] pressed in
+            MainActor.assumeIsolated {
+                if pressed { self?.beginRecording() } else { self?.endRecording(send: true) }
+            }
+        }
+        // Keep Gemini's connection clock running without opening the microphone.
+        idleClock?.invalidate()
+        let clock = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.recording else { return }
+                self.reconnectIfDue()
+                if self.client?.planner == nil, !self.busy,
+                   self.gate.pass(Data(count: 32000), isSound: false) == .keepAlive { self.transmit(.keepAlive) }
+            }
+        }
+        RunLoop.main.add(clock, forMode: .common)
+        idleClock = clock
+        updateMood()
+    }
+
+    private func beginRecording() {
+        guard holdToTalk, !quiet, !recording, phase == .ready, !busy else { return }
+        held = HeldCapture()
+        pausedByUser = false
+        recording = true
+        startMic()
+        updateMood()
+        // Carbon may deliver the number-key release later than the modifier release.
+        releaseWatch = Task { [weak self] in
+            var commandWasDown = NSEvent.modifierFlags.contains(.command)
+            // Some keyboards miss the Carbon release when modifiers change.
+            // Only rely on key state if macOS actually reported a down edge.
+            var oneWasDown = false
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled, let self, self.recording else { return }
+                let down = NSEvent.modifierFlags.contains(.command)
+                if down { commandWasDown = true }
+                let oneDown = HotKey.oneDown
+                if oneDown { oneWasDown = true }
+                if (commandWasDown && !down) || (oneWasDown && !oneDown) {
+                    self.endRecording(send: true)
+                    return
+                }
+            }
+        }
+    }
+
+    private func endRecording(send: Bool) {
+        guard recording else { return }
+        recording = false
+        var utterance = held?.close() ?? HeldSpeech()
+        held = nil
+        releaseWatch?.cancel()
+        micMonitor?.cancel()
+        audio.stop()
+        micLevel = 0
+        lastSpeechAt = .distantPast
+        defer { updateMood() }
+        guard send, phase == .ready, !busy else { return }
+        let count = utterance.count
+        guard let samples = utterance.take() else {
+            let message: String
+            if count == 0 { message = "Нет данных с микрофона. Проверь вход в настройках звука." }
+            else if count <= 3200 { message = "Запись слишком короткая. Удерживай ⌘1 до конца фразы." }
+            else { message = "Микрофон передал тишину. Проверь выбранный вход и громкость." }
+            overlay.showCaption(message, for: 5)
+            return
+        }
+        halt.end()
+        if let planner = client?.planner {
+            planner.start(nil, audio: samples, explicit: true)
+        } else {
+            for offset in stride(from: 0, to: samples.count, by: 3200) {
+                client?.sendAudio(samples.subdata(in: offset..<min(offset + 3200, samples.count)))
+            }
+            client?.endAudioStream()
+        }
+    }
+
+    private func resetInput() {
+        endRecording(send: false)
+        idleClock?.invalidate()
+        idleClock = nil
+        talkKey = nil
+        micMonitor?.cancel()
+        audio.stop()
+        micLevel = 0
+        client?.planner?.pcm.removeAll()
+        gate = MicGate(tail: client?.planner == nil ? 2 : 0.8)
+        pending = []
+        speechConfirmed = false
+        lastSpeechAt = .distantPast
+        lastBusySound = -.infinity
+    }
+
     private func startMic() {
-        audio.start(for: .call) { [weak self] error in self?.fail("Microphone problem: \(error.localizedDescription)") }
+        micMonitor?.cancel()
+        missingAudio = false
+        lastChunkAt = 0
+        lastSignalAt = Self.now
+        micMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, let self, self.isOnCall, !self.quiet else { return }
+                let missing = Self.now - self.lastChunkAt >= 3
+                if missing && !self.missingAudio {
+                    self.micLevel = 0
+                    self.overlay.showCaption("No microphone data. Check System Settings → Sound → Input.", for: 6)
+                }
+                self.missingAudio = missing
+                self.updateMood()
+            }
+        }
+        audio.start(capture: held) { [weak self] error in self?.fail("Microphone problem: \(error.localizedDescription)") }
     }
 
     /// Everything off, the mic included.
@@ -129,9 +277,12 @@ final class Agent: ObservableObject {
         overlay.hide()
         wake.reset()
         gate = MicGate()
+        micMonitor?.cancel()
+        micLevel = 0
+        speechConfirmed = false
+        lastSpeechAt = .distantPast
         pending = []
         wasCalled = false
-        introduceVoice = false
         // The next call is a new conversation. What was open or said in this one may no longer hold.
         resumeHandle = nil
         history = []
@@ -153,10 +304,8 @@ final class Agent: ObservableObject {
     /// turned on the wake word.
     func hangUp() {
         log.info("hung up")
-        let audible = speaks
         stop()
         phase = .disconnected
-        if audible { NSSound(named: "Bottle")?.play() }
         waitForWakeWord()
     }
 
@@ -170,7 +319,7 @@ final class Agent: ObservableObject {
 
     private func waitForWakeWord() {
         wake.reset()
-        guard Settings.wakeWord else { return audio.stop() }
+        guard !holdToTalk, Settings.wakeWord else { return audio.stop() }
         guard wake.isUsable else {
             audio.stop()
             if !WakeListener.isDenied {
@@ -182,7 +331,7 @@ final class Agent: ObservableObject {
             return
         }
         stayAwake()
-        audio.start(for: .wakeWord) { [weak self] error in
+        audio.start { [weak self] error in
             self?.log.error("wake word mic: \(error.localizedDescription, privacy: .public)")
             // Most likely another app or a device change got in the way.
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
@@ -194,15 +343,16 @@ final class Agent: ObservableObject {
 
     /// The user said the name. The mic keeps running, and what they said goes out first.
     private func answer(_ spoken: [Data]) {
-        guard isWaiting else { return }
+        guard isWaiting, !holdToTalk else { return }
         log.info("woken up")
         gate = wake.gate
+        speechConfirmed = true
         pending = [.send(spoken)]
         // Recognized only after the user went quiet, so no pause will follow from the mic.
         // The server needs to hear one, or it waits for the end of the sentence forever.
         if !gate.isOpen { pending += [.send([Data(count: 32000)]), .endStream] }
+        pausedByUser = false
         wasCalled = true
-        if Settings.voiceOutput { NSSound(named: "Pop")?.play() }
         watchUser()
         // The one that heard the name listens on until this one is ready.
         startMic()
@@ -215,7 +365,9 @@ final class Agent: ObservableObject {
     private func watchUser() {
         if mouseMonitor == nil {
             mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
-                guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Computer.eventTag else { return }
+                guard let cg = event.cgEvent,
+                      cg.getIntegerValueField(.eventSourceUserData) != Computer.eventTag,
+                      cg.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else { return }
                 MainActor.assumeIsolated { self?.userUsedMouse(event) }
             }
         }
@@ -229,27 +381,31 @@ final class Agent: ObservableObject {
 
     private func userUsedMouse(_ event: NSEvent) {
         let isMove = event.type == .mouseMoved || event.type == .leftMouseDragged
+        if isMove, let point = event.cgEvent?.location,
+           toolbox.computer.mousePath.matches(point, at: event.timestamp) { return }
         let wantsMouse = !isMove || takeover.moved(x: event.deltaX, y: event.deltaY, at: event.timestamp)
         guard wantsMouse, taskRunning, halt.reason == nil,
               Takeover.isPossible(usedHands: usedHands, isWorking: worker != nil || !queue.isEmpty,
-                                  isTalking: audio.isPlaying || Date().timeIntervalSince(saidAt) < 1) else { return }
+                                  isTalking: Date().timeIntervalSince(saidAt) < 1) else { return }
         log.info("user took the mouse")
         interruptByUser(.mouse)
-        // Not over a reply that is still being read.
-        if speaks || saidIsOld { overlay.showCaption("It’s all yours.", for: 2) }
+
     }
 
     // MARK: Typing
 
     /// The text box opened. What it says may change the task, and the keys must not mix.
     func pauseForTyping() {
-        if taskRunning { interruptByUser(.typing) }
+        if recording || taskRunning || client?.planner != nil { interruptByUser(.typing) }
     }
 
     /// A typed request. One made while connecting goes out as soon as the call is up.
     func submit(_ text: String) {
         guard isOnCall else { return }
+        endRecording(send: false)
+        pausedByUser = false
         typedText = typedText.map { $0 + "\n" + text } ?? text
+        updateMood()
         if phase == .ready { sendTyped() }
     }
 
@@ -264,21 +420,24 @@ final class Agent: ObservableObject {
             halt.end()
             heardText = text
             heardIsOld = false
-            audio.stopPlayback()
+            liveReplyPending = client?.planner == nil
             client?.sendText(text)
+            updateMood()
         }
     }
 
     func setQuiet(_ on: Bool) {
         guard isOnCall, on != quiet else { return }
         if on {
-            audio.stop()
+            resetInput()
             beQuiet()
         } else {
             endQuiet()
-            startMic()
+            pausedByUser = false
+            if holdToTalk { configureShortcut() } else { startMic() }
         }
-        voiceOutputChanged()
+        saidIsOld = true
+        updateMood()
     }
 
     private func beQuiet() {
@@ -301,29 +460,11 @@ final class Agent: ObservableObject {
 
     // MARK: Voice and text
 
-    /// Whether replies are spoken right now.
-    private var speaks: Bool { Settings.voiceOutput && !quiet }
-
-    func voiceOutputChanged() {
-        if speaks { overlay.hideCaption() } else { audio.stopPlayback() }
-        saidIsOld = true
-        // The modality is fixed when connecting, so switching it takes a new connection.
-        if wantedOutput != output { reconnectWhenIdle = true }
-    }
-
-    /// The voice is fixed per connection too, and a resumed one falls back to the old voice,
-    /// so this starts a fresh one and hands it the history. During a call the new voice says
-    /// something, so the user hears what they picked.
-    func voiceChanged() {
-        voiceIsNew = true
-        guard isOnCall, output == .audio, speaks else { return }
-        introduceVoice = true
-        reconnectWhenIdle = true
-    }
-
-    private var wantedOutput: OutputModality { speaks || textRefused ? .audio : .text }
+    private var wantedOutput: OutputModality { Settings.planner == .gemini && textRefused ? .audio : .text }
 
     private func dropConnection() {
+        if holdToTalk { resetInput() }
+        liveReplyPending = false
         client?.close()
         client = nil
         queue = []
@@ -331,7 +472,6 @@ final class Agent: ObservableObject {
         taskRunning = false
         halt = Halt()
         toolbox.computer.releaseAll()
-        audio.stopPlayback()
         reconnectWhenIdle = false
         hangUpAfterReply = false
         // Whatever comes next is a new exchange, even if the last one was cut short.
@@ -340,16 +480,13 @@ final class Agent: ObservableObject {
     }
 
     private func connect() {
-        guard let key = Settings.apiKey else { return }
+        guard Settings.configured else { return }
+        let key = Settings.apiKey ?? ""
         reconnectTask?.cancel()
         dropConnection()
         phase = .connecting
         sentFingerprint = []
         output = wantedOutput
-        if voiceIsNew {
-            voiceIsNew = false
-            resumeHandle = nil
-        }
         startedFresh = resumeHandle == nil
         let client = LiveClient()
         self.client = client
@@ -403,7 +540,7 @@ final class Agent: ObservableObject {
     }
 
     private func reconnectIfDue() {
-        guard reconnectWhenIdle, phase == .ready, worker == nil, queue.isEmpty, !audio.isPlaying,
+        guard reconnectWhenIdle, phase == .ready, !recording, worker == nil, queue.isEmpty,
               Date().timeIntervalSince(lastSpeechAt) > 2 else { return }
         connect()
     }
@@ -411,19 +548,29 @@ final class Agent: ObservableObject {
     // MARK: Events from Gemini
 
     private func handle(_ event: LiveEvent) {
+        defer { updateMood() }
         switch event {
         case .ready:
+            if let planner = client?.planner {
+                gate.tail = 0.8
+                planner.onStage = { [weak self] stage in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        if stage == .transcribing {
+                            self.overlay.showCaption(Settings.transcriber.rawValue + " · Transcribing…", for: 10)
+                        }
+                        self.updateMood()
+                    }
+                }
+            }
             phase = .ready
+            configureShortcut()
             overlay.show()
             if announceReady {
                 announceReady = false
-                overlay.showCaption("Ready. Just talk to me. Esc stops me.", for: 5)
+                overlay.showCaption(holdToTalk ? "Hold ⌘1 to speak. Release to send." : "Ready. Just talk to me. Esc stops me.", for: 5)
             }
             if startedFresh { client?.sendHistory(history) }
-            if introduceVoice {
-                introduceVoice = false
-                client?.sendText("(The user just picked this voice for you. Say one short sentence so they can hear it, in the language you have been speaking.)")
-            }
             if wasCalled, !wake.heardMore, Date().timeIntervalSince(lastSpeechAt) > 0.5 {
                 // A name alone has no language, and from its sound Gemini picks one at random.
                 pending = []
@@ -448,39 +595,45 @@ final class Agent: ObservableObject {
                 guard let self, let current, self.client === current else { return }
                 self.failedAttempts = 0
             }
-        case .audio(let pcm):
-            if speaks { audio.play(pcm) }
+        case .audio:
+            liveReplyPending = true
         case .outputText(let text):
+            if client?.planner == nil { liveReplyPending = true }
             saidText = saidIsOld ? text : saidText + text
             saidIsOld = false
             saidAt = Date()
             heardIsOld = true
-            if !speaks || output == .text { overlay.showCaption(saidText) }
+            overlay.showCaption(saidText)
         case .inputText(let text):
+            if client?.planner != nil {
+                overlay.showCaption("“" + text + "”", for: 5)
+            }
             heardText = heardIsOld ? text : heardText + text
             heardIsOld = false
             halt.heardWords(at: Self.now)
             // Speech too quiet for the local detector still deserves a fresh look.
             if worker == nil, Date().timeIntervalSince(lastFrameAt) > 2 { sendFrameSoon() }
         case .interrupted:
+            liveReplyPending = false
             if worker == nil { taskRunning = false }
-            audio.stopPlayback()
             overlay.hideCaption()
             saidIsOld = true
         case .turnComplete:
+            liveReplyPending = false
             if !saidIsOld {
                 history = (history + [Exchange(heard: heardText, said: saidText)]).suffix(12)
             }
             saidIsOld = true
             heardIsOld = true
+            if client?.planner != nil { taskRunning = false }
             if worker == nil, queue.isEmpty {
                 taskRunning = false
                 halt.end()
                 // The model can forget a key_up or mouse_up, and Cmd would stay down for the user.
                 toolbox.computer.releaseAll()
             }
-            if !speaks || output == .text { overlay.hideCaption(after: min(15, 3 + Double(saidText.count) * 0.05)) }
-            if hangUpAfterReply { hangUpOnceQuiet() }
+            overlay.hideCaption(after: min(15, 3 + Double(saidText.count) * 0.05))
+            if hangUpAfterReply { finishCall() }
         case .toolCalls(let calls):
             saidIsOld = true
             heardIsOld = true
@@ -492,6 +645,7 @@ final class Agent: ObservableObject {
             queue.append(calls)
             runNext()
         case .toolCallsCancelled(let ids):
+            liveReplyPending = false
             cancelledCalls.formUnion(ids)
             worker?.cancel()
             taskRunning = false
@@ -508,9 +662,44 @@ final class Agent: ObservableObject {
     // MARK: Microphone and screen
 
     private func heard(_ pcm: Data, _ detector: SpeechDetector) {
-        if isWaiting { return wake.hear(pcm, isSound: detector.isSound) }
+        if isWaiting {
+            if !holdToTalk { wake.hear(pcm, isSound: detector.isSound) }
+            return
+        }
         guard phase == .ready || phase == .connecting else { return }
+        if !quiet {
+            lastChunkAt = Self.now
+            if detector.level > 0 { lastSignalAt = lastChunkAt }
+            missingAudio = false
+            micLevel = audio.level
+        }
+        if holdToTalk {
+            guard recording, !quiet else {
+                if quiet, client?.planner == nil, gate.pass(pcm, isSound: false) == .keepAlive { transmit(.keepAlive) }
+                reconnectIfDue()
+                return
+            }
+            if !capturing && detector.level > 0.0002 { sendFrameSoon() }
+            if held?.full == true {
+                endRecording(send: false)
+                overlay.showCaption("Recording stopped at two minutes. Please use a shorter command.", for: 5)
+            }
+            updateMood()
+            return
+        }
+        // Never let room noise replace an active request. Wait for a pause
+        // before arming again if someone was talking while the agent worked.
+        if busy || Self.now - lastBusySound < 0.6 {
+            if detector.isSound { lastBusySound = Self.now }
+            gate = MicGate(tail: client?.planner == nil ? 2 : 0.8)
+            speechConfirmed = false
+            client?.planner?.pcm.removeAll()
+            updateMood()
+            reconnectIfDue()
+            return
+        }
         if wasCalled { wake.hear(pcm, isSound: detector.isSound) }
+        if detector.isSpeech { speechConfirmed = true; pausedByUser = false }
         let action = gate.pass(pcm, isSound: detector.isSound)
         if phase == .ready, pending.isEmpty {
             transmit(action)
@@ -531,9 +720,23 @@ final class Agent: ObservableObject {
 
     private func transmit(_ action: MicGate.Action) {
         switch action {
-        case .send(let chunks): chunks.forEach { client?.sendAudio($0) }
-        case .endStream: client?.endAudioStream()
+        case .send(let chunks):
+            chunks.forEach { client?.sendAudio($0) }
+            // Bound this turn even if continuous background sound masks every pause.
+            if let planner = client?.planner, planner.pcm.count >= 30 * 32000 {
+                gate = MicGate(tail: 0.8)
+                transmit(.endStream)
+            }
+        case .endStream:
+            defer { speechConfirmed = false }
+            // A single transient must not cancel an in-flight model request.
+            if let planner = client?.planner, !speechConfirmed {
+                planner.pcm.removeAll()
+                return
+            }
+            client?.endAudioStream()
         case .keepAlive:
+            guard Settings.planner == .gemini else { return }
             client?.sendAudio(Data(count: 3200))
             client?.endAudioStream()
         case .nothing: break
@@ -640,37 +843,65 @@ final class Agent: ObservableObject {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard let self, self.client === client, self.hangUpAfterReply else { return }
-                self.hangUpOnceQuiet()
+                self.finishCall()
             }
         }
     }
 
-    private func hangUpOnceQuiet() {
+    private func finishCall() {
         hangUpAfterReply = false
         let current = client
         Task { [weak self] in
-            while let self, self.client === current, self.audio.isPlaying { try? await Task.sleep(nanoseconds: 100_000_000) }
             guard let self, let current, self.client === current else { return }
             self.hangUp()
         }
     }
 
     private func interruptByUser(_ reason: Halt.Reason) {
-        guard taskRunning || audio.isPlaying else { return }
+        if busy || recording || liveReplyPending { pausedByUser = true }
+        liveReplyPending = false
+        defer { updateMood() }
+        endRecording(send: false)
+        client?.planner?.cancel()
         if taskRunning {
             halt.stop(reason, calls: (running + queue.joined()).map(\.id), at: Self.now)
             worker?.cancel()
+            if client?.planner != nil {
+                queue.removeAll()
+                taskRunning = false
+                hangUpAfterReply = false
+                toolbox.computer.releaseAll()
+            }
         }
         guard reason.silences else { return }
-        audio.stopPlayback()
         overlay.hideCaption()
     }
 
     private func updateMood() {
-        overlay.level = CGFloat(audio.level)
-        if phase != .ready { overlay.mood = .offline }
-        else if worker != nil { overlay.mood = .working }
-        else if Date().timeIntervalSince(lastSpeechAt) < 0.6 { overlay.mood = .hearing }
-        else { overlay.mood = .listening }
+        let stage = client?.planner?.stage ?? .idle
+        let hearing = !quiet && !missingAudio && !busy &&
+            (holdToTalk ? recording : gate.isOpen || Date().timeIntervalSince(lastSpeechAt) < 0.6)
+        let monitoring = !holdToTalk && !quiet && !missingAudio && lastChunkAt > 0 && !busy
+        let feedback = Overlay.Feedback(ready: phase == .ready, hearing: hearing, stage: stage,
+                                        acting: busy, monitorInput: monitoring)
+        overlay.display(feedback, level: CGFloat(micLevel))
+        cloud.display(phase == .off ? nil : CloudStatus.resolve(
+            ready: phase == .ready, busy: busy || liveReplyPending,
+            listening: !pausedByUser && !quiet && !missingAudio && (!holdToTalk || recording)))
+        let status: String
+        switch feedback.mood {
+        case .offline: status = "Disconnected"
+        case .working:
+            status = worker != nil ? "Working…" : stage == .transcribing ? "Transcribing…" : "Thinking…"
+        case .hearing: status = "Hearing you…"
+        case .listening:
+            if quiet { status = "Mic off" }
+            else if holdToTalk && !recording { status = talkKey == nil ? "⌘1 unavailable" : "Hold ⌘1 to talk" }
+            else if missingAudio { status = "No mic data" }
+            else if lastChunkAt == 0 { status = "Starting mic…" }
+            else if Self.now - lastSignalAt > 4 { status = "No input signal" }
+            else { status = "Listening" }
+        }
+        if micStatus != status { micStatus = status }
     }
 }

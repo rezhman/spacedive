@@ -1,39 +1,26 @@
 import AVFoundation
 
-/// Mic in (16 kHz PCM16 mono) and Gemini's voice out (24 kHz PCM16 mono) on one engine,
-/// so Apple's voice processing can cancel Spacedive's own voice out of the mic.
-/// Call from the main thread; `onChunk` is delivered there too.
+/// Delivers 16 kHz PCM16 mono on the main queue.
 final class AudioIO {
-    enum Purpose {
-        /// Spacedive talks too, so its own voice has to be cancelled out of the mic.
-        case call
-        /// Only listening for the name. Nothing plays, and cancelling echo would take a fifth
-        /// of a CPU core around the clock.
-        case wakeWord
-    }
-
     /// A PCM16 chunk, and what the local detector made of it.
     var onChunk: ((Data, SpeechDetector) -> Void)?
 
-    var isPlaying: Bool { pendingBuffers > 0 || !early.isEmpty }
     /// Loudness of the last mic chunk, 0 to 1.
-    var level: Float { min(1, speech.level * 12) }
+    var level: Float { Self.meter(speech.level) }
 
-    private static let voiceFormat = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
-    /// Starting an engine with echo cancelling takes up to 1.5 s, which would freeze the app.
+    static func meter(_ rms: Float) -> Float {
+        min(1, max(0, (20 * log10(max(rms, 0.00001)) + 72) / 58))
+    }
+
     private static let queue = DispatchQueue(label: "com.spacedive.audio", qos: .userInitiated)
 
     private struct Running {
         let engine: AVAudioEngine
-        /// Only for calls.
-        let player: AVAudioPlayerNode?
-        let echoCancelled: Bool
         /// Tells its chunks from those of an engine it replaced.
         let id: Int
 
         func stop() {
             engine.inputNode.removeTap(onBus: 0)
-            player?.stop()
             engine.stop()
         }
     }
@@ -42,27 +29,28 @@ final class AudioIO {
     /// Counts starts and stops, so a start that was overtaken is thrown away.
     private var latest = 0
     private var isStarting = false
-    /// Arrived before the engine was up.
-    private var early: [Data] = []
-    private var pendingBuffers = 0
-    private var generation = 0
     private var configObserver: NSObjectProtocol?
     private var speech = SpeechDetector()
 
     /// Returns at once. What ran before keeps listening until the new engine takes over, so
     /// nothing that is said in between gets lost.
-    func start(for purpose: Purpose, failed: @escaping (Error) -> Void) {
+    func start(capture: HeldCapture? = nil, failed: @escaping (Error) -> Void) {
         latest += 1
         let id = latest
         isStarting = true
-        let deliver = { [weak self] (pcm: Data) in DispatchQueue.main.async { self?.deliver(pcm, from: id) } }
+        let deliver = { [weak self] (pcm: Data) in
+            // Commit PCM before dispatching meter updates. A key-up can overtake
+            // queued UI work, especially during screen capture.
+            capture?.append(pcm)
+            DispatchQueue.main.async { self?.deliver(pcm, from: id) }
+        }
         Self.queue.async {
-            let result = Result { try Self.launch(purpose, id: id, deliver: deliver) }
+            let result = Result { try Self.launch(id: id, deliver: deliver) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.latest == id else { return (try? result.get())?.stop() ?? () }
                 self.isStarting = false
                 switch result {
-                case .success(let new): self.take(over: new, for: purpose)
+                case .success(let new): self.take(over: new, capture: capture, failed: failed)
                 case .failure(let error):
                     self.stop()
                     failed(error)
@@ -71,8 +59,9 @@ final class AudioIO {
         }
     }
 
-    private func take(over new: Running, for purpose: Purpose) {
+    private func take(over new: Running, capture: HeldCapture?, failed: @escaping (Error) -> Void) {
         tearDown()
+        speech = SpeechDetector()
         running = new
         // Headphones plugged in, default device changed: the engine stops itself.
         configObserver = NotificationCenter.default.addObserver(
@@ -80,69 +69,40 @@ final class AudioIO {
         ) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 guard let self, let running = self.running, running.id == new.id, !self.isStarting, !running.engine.isRunning else { return }
-                self.start(for: purpose) { _ in }
+                self.start(capture: capture, failed: failed)
             }
         }
-        let waiting = early
-        early = []
-        waiting.forEach(play)
     }
 
     func stop() {
         latest += 1
         isStarting = false
-        early = []
         tearDown()
     }
 
     private func tearDown() {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         configObserver = nil
-        generation += 1
-        pendingBuffers = 0
-        // Letting go of echo cancelling takes a third of a second, too long to wait for here.
-        if let running { DispatchQueue.global(qos: .userInitiated).async { running.stop() } }
+        if let running { Self.queue.async { running.stop() } }
         running = nil
     }
 
     // MARK: Starting, off the main thread
 
-    private static func launch(_ purpose: Purpose, id: Int, deliver: @escaping (Data) -> Void) throws -> Running {
-        guard purpose == .call else { return try launch(id: id, speaks: false, cancelsEcho: false, deliver: deliver) }
-        // Some audio devices refuse voice processing. Without it the mic is
-        // muted while Spacedive talks, so it can't hear itself.
-        return try (try? launch(id: id, speaks: true, cancelsEcho: true, deliver: deliver))
-            ?? launch(id: id, speaks: true, cancelsEcho: false, deliver: deliver)
-    }
-
-    private static func launch(id: Int, speaks: Bool, cancelsEcho: Bool, deliver: @escaping (Data) -> Void) throws -> Running {
+    private static func launch(id: Int, deliver: @escaping (Data) -> Void) throws -> Running {
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        if cancelsEcho {
-            try input.setVoiceProcessingEnabled(true)
-            input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
-        }
-        let player = speaks ? AVAudioPlayerNode() : nil
-        if let player {
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: voiceFormat)
-            // Set by hand because the default connection copies the device's format, which
-            // doesn't work with the voice unit and is briefly invalid after it fails.
-            engine.connect(engine.mainMixerNode, to: engine.outputNode,
-                           format: AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
-        }
-
         guard input.outputFormat(forBus: 0).sampleRate > 0 else {
             throw NSError(domain: "Spacedive", code: 1, userInfo: [NSLocalizedDescriptionKey: "No microphone found"])
         }
         // No explicit format: right after a device change the reported one can be
         // stale, and AVAudioEngine crashes the app on a mismatch.
         let converter = MicConverter()
-        input.installTap(onBus: 0, bufferSize: 4800, format: nil) { buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             if let pcm = converter.convert(buffer) { deliver(pcm) }
         }
 
-        let running = Running(engine: engine, player: player, echoCancelled: cancelsEcho, id: id)
+        let running = Running(engine: engine, id: id)
         do {
             engine.prepare()
             try engine.start()
@@ -150,7 +110,6 @@ final class AudioIO {
             running.stop()
             throw error
         }
-        player?.play()
         return running
     }
 
@@ -158,48 +117,13 @@ final class AudioIO {
 
     private func deliver(_ pcm: Data, from id: Int) {
         guard let running, running.id == id else { return }
-        let heard = !running.echoCancelled && isPlaying ? Data(count: pcm.count) : pcm
-        speech.hear(heard)
-        onChunk?(heard, speech)
-    }
-
-    // MARK: Playback
-
-    func play(_ pcm: Data) {
-        guard let player = running?.player, running?.engine.isRunning == true else {
-            if isStarting { early.append(pcm) }
-            return
-        }
-        let count = pcm.count / 2
-        guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: Self.voiceFormat, frameCapacity: AVAudioFrameCount(count)) else { return }
-        buffer.frameLength = AVAudioFrameCount(count)
-        pcm.withUnsafeBytes { raw in
-            for i in 0..<count {
-                let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))
-                buffer.floatChannelData![0][i] = Float(sample) / 32768
-            }
-        }
-        pendingBuffers += 1
-        let current = generation
-        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self, self.generation == current else { return }
-                self.pendingBuffers -= 1
-            }
-        }
-    }
-
-    func stopPlayback() {
-        generation += 1
-        pendingBuffers = 0
-        early = []
-        running?.player?.stop()
-        if running?.engine.isRunning == true { running?.player?.play() }
+        speech.hear(pcm)
+        onChunk?(pcm, speech)
     }
 }
 
 /// Turns whatever the mic delivers into 16 kHz PCM16 mono. Used on the tap's thread only.
-private final class MicConverter: @unchecked Sendable {
+final class MicConverter: @unchecked Sendable {
     private static let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
     private var converter: AVAudioConverter?
 
@@ -211,10 +135,23 @@ private final class MicConverter: @unchecked Sendable {
         }
         guard let converter, let source = buffer.floatChannelData, buffer.frameLength > 0,
               let mono = AVAudioPCMBuffer(pcmFormat: converter.inputFormat, frameCapacity: buffer.frameLength) else { return nil }
-        // Voice processing can hand over many channels; only the first is the clean mic.
+        // USB interfaces often put the active microphone on input 2. Mixing
+        // channels can cancel opposite phases, so use the strongest one.
         mono.frameLength = buffer.frameLength
         let stride = buffer.stride
-        for i in 0..<Int(buffer.frameLength) { mono.floatChannelData![0][i] = source[0][i * stride] }
+        let count = Int(buffer.frameLength)
+        var selected = source[0]
+        var maximum: Float = -1
+        for index in 0..<Int(buffer.format.channelCount) {
+            let channel = buffer.format.isInterleaved ? source[0].advanced(by: index) : source[index]
+            var energy: Float = 0
+            for i in 0..<count {
+                let sample = channel[i * stride]
+                energy += sample * sample
+            }
+            if energy > maximum { maximum = energy; selected = channel }
+        }
+        for i in 0..<count { mono.floatChannelData![0][i] = selected[i * stride] }
 
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * Self.output.sampleRate / rate) + 32
         guard let result = AVAudioPCMBuffer(pcmFormat: Self.output, frameCapacity: capacity) else { return nil }
@@ -235,7 +172,7 @@ private final class MicConverter: @unchecked Sendable {
 /// this only decides what is worth sending at all.
 struct SpeechDetector {
     private(set) var level: Float = 0
-    private var floor: Float = 0.005
+    private var floor: Float = 0.001
     private var loudTime: Double = 0
 
     /// Anything above the room's background, so quiet speech passes too.
@@ -251,11 +188,12 @@ struct SpeechDetector {
         }
         let duration = Double(count) / 16000
         level = (sum / Float(count)).squareRoot()
-        isSound = level > max(0.0025, floor * 2)
-        loudTime = level > max(0.008, floor * 3) ? loudTime + duration : 0
+        isSound = level > max(0.0015, floor * 2)
+        loudTime = isSound ? loudTime + duration : 0
         isSpeech = loudTime >= 0.15
         // Follow quiet at once and noise slowly, so steady noise stops counting.
-        floor = level < floor ? level : floor + (level - floor) * Float(min(1, duration * 0.1))
+        let background = min(level, max(floor * 3, 0.002))
+        floor = level < floor ? level : floor + (background - floor) * Float(min(1, duration * 0.25))
     }
 }
 
@@ -267,7 +205,7 @@ struct MicGate {
     /// Sent ahead of the first sound, so words don't lose their beginning.
     private static let leadIn = 0.5
     /// Well past the server's own end-of-turn silence, which needs to hear the pause.
-    private static let tail = 2.0
+    var tail = 2.0
     /// The server hangs up after 120 seconds without a message.
     private static let keepAliveEvery = 60.0
 
@@ -280,7 +218,7 @@ struct MicGate {
         let duration = Double(chunk.count / 2) / 16000
         quietTime = isSound ? 0 : quietTime + duration
         if isOpen {
-            guard quietTime >= Self.tail else { return .send([chunk]) }
+            guard quietTime + 1e-6 >= tail else { return .send([chunk]) }
             isOpen = false
             quietTime = 0
             return .endStream
@@ -300,5 +238,57 @@ struct MicGate {
             return .keepAlive
         }
         return .nothing
+    }
+}
+
+/// Only samples captured between the two shortcut events belong to the turn.
+struct HeldSpeech {
+    private var pcm = Data()
+    private static let limit = 120 * 32000
+    var full: Bool { pcm.count >= Self.limit }
+    var count: Int { pcm.count }
+
+    mutating func append(_ chunk: Data) {
+        pcm.append(chunk.prefix(Self.limit - pcm.count))
+    }
+
+    mutating func take() -> Data? {
+        defer { self = HeldSpeech() }
+        guard pcm.count > 3200 else { return nil }
+        // The user explicitly delimited this utterance. Don't apply the
+        // hands-free noise gate a second time to quiet syllables.
+        let peak = pcm.withUnsafeBytes { bytes in
+            bytes.bindMemory(to: Int16.self).reduce(0) { max($0, abs(Int($1))) }
+        }
+        guard peak >= 8 else { return nil }
+        let gain = min(16, 8192 / peak)
+        if gain > 1 {
+            pcm.withUnsafeMutableBytes { raw in
+                let samples = raw.bindMemory(to: Int16.self)
+                for i in samples.indices { samples[i] = Int16(Int(samples[i]) * gain) }
+            }
+        }
+        return pcm
+    }
+}
+
+/// Each button press owns its own buffer, including while AVAudioEngine starts.
+final class HeldCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var speech = HeldSpeech()
+    private var closed = false
+
+    func append(_ pcm: Data) {
+        lock.withLock { if !closed { speech.append(pcm) } }
+    }
+
+    var full: Bool { lock.withLock { speech.full } }
+
+    func close() -> HeldSpeech {
+        lock.withLock {
+            closed = true
+            defer { speech = HeldSpeech() }
+            return speech
+        }
     }
 }

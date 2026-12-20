@@ -76,3 +76,22 @@ struct Halt {
     func reason(for call: String) -> Reason? { calls[call] ?? reason }
     mutating func answered(_ ids: [String]) { ids.forEach { calls[$0] = nil } }
 }
+
+
+/// WindowServer may coalesce pointer moves and lose the custom event tag.
+/// Match only recent locations from the agent's path, never a physical click.
+struct MousePath {
+    private var points: [(point: CGPoint, time: Double)] = []
+
+    mutating func record(_ point: CGPoint, at now: Double) {
+        points.removeAll { now - $0.time > 0.12 }
+        points.append((point, now))
+    }
+
+    func matches(_ point: CGPoint, at now: Double) -> Bool {
+        points.contains {
+            (0...0.12).contains(now - $0.time) &&
+            hypot(point.x - $0.point.x, point.y - $0.point.y) < 2
+        }
+    }
+}

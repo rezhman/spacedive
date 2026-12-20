@@ -13,7 +13,10 @@ final class Toolbox {
     /// What was typed last and where, to tell whether a message has left its box.
     private var typed: (text: String, field: AXUIElement)?
 
-    init(overlay: Overlay) { self.overlay = overlay }
+    init(overlay: Overlay) {
+        self.overlay = overlay
+        computer.overlay = overlay
+    }
 
     // MARK: Declarations
 

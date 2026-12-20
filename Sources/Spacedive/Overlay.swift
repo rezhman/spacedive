@@ -19,14 +19,23 @@ final class Overlay {
     private var hideCaptionTask: Task<Void, Never>?
     private var hideHighlightTask: Task<Void, Never>?
 
-    var mood: Mood {
-        get { pointerModel.mood }
-        set { if pointerModel.mood != newValue { pointerModel.mood = newValue } }
+    struct Feedback: Equatable {
+        let mood: Mood
+        let bars: Bool
+
+        init(ready: Bool, hearing: Bool, stage: OpenAIPlanner.Stage, acting: Bool,
+             monitorInput: Bool = false) {
+            bars = ready && (hearing || (monitorInput && stage == .idle && !acting))
+            if !ready { mood = .offline }
+            else if acting || stage != .idle { mood = .working }
+            else { mood = hearing ? .hearing : .listening }
+        }
     }
 
-    /// Mic loudness, 0 to 1. Drawn only while the user is talking.
-    var level: CGFloat = 0 {
-        didSet { if mood == .hearing { pointerModel.level = level } }
+    func display(_ feedback: Feedback, level: CGFloat) {
+        if pointerModel.feedback != feedback { pointerModel.feedback = feedback }
+        if feedback.bars { pointerModel.push(level) }
+        else if pointerModel.levels != [0, 0, 0, 0] { pointerModel.levels = [0, 0, 0, 0] }
     }
 
     /// Puts the pointer on screen. Only while a call is up.
@@ -65,18 +74,43 @@ final class Overlay {
         position = nil
     }
 
+    private var automatic = false
+
+    // The programmatic path is already eased. A second interpolation makes
+    // the colored pointer lag behind its own trail.
+    func trackMovement(_ point: CGPoint?) {
+        automatic = point != nil
+        guard let point, showsPointer else { return }
+        let mouse = Screen.toAppKit(CGRect(origin: point, size: .zero)).origin
+        follow(mouse: mouse, exact: true)
+    }
+
     private func follow() {
-        let mouse = NSEvent.mouseLocation
-        let target = CGPoint(x: mouse.x + 8, y: mouse.y - 58)
+        guard !automatic else { return }
+        follow(mouse: NSEvent.mouseLocation, exact: false)
+    }
+
+    private func follow(mouse: CGPoint, exact: Bool) {
+        let area = NSScreen.screens.first { $0.frame.contains(mouse) }?.frame
+        let target = Self.origin(for: mouse, within: area)
         let current = position ?? target
         guard hypot(target.x - current.x, target.y - current.y) > 0.3 || position == nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        let part = Self.catchUp(after: now - lastStep)
+        let part = exact ? 1 : Self.catchUp(after: now - lastStep)
         lastStep = now
         let next = CGPoint(x: current.x + (target.x - current.x) * part, y: current.y + (target.y - current.y) * part)
         position = next
         pointer.setFrameOrigin(next)
         placeCaption()
+    }
+
+    nonisolated static func origin(for mouse: CGPoint, within screen: CGRect?) -> CGPoint {
+        var point = CGPoint(x: mouse.x + 8, y: mouse.y - 58)
+        if let screen {
+            point.x = min(point.x, screen.maxX - 72)
+            point.y = max(point.y, screen.minY)
+        }
+        return point
     }
 
     /// How much of the distance to the mouse to cover. Goes by time, not by frames, or the pointer
@@ -172,7 +206,7 @@ final class Overlay {
         }, completionHandler: { MainActor.assumeIsolated { done?() } })
     }
 
-    private static func panel<V: View>(_ view: V, size: CGSize) -> NSPanel {
+    static func panel<V: View>(_ view: V, size: CGSize) -> NSPanel {
         let host = NSHostingView(rootView: view)
         host.sizingOptions = []
         let panel = NSPanel(contentRect: CGRect(origin: .zero, size: size),
@@ -193,15 +227,19 @@ final class Overlay {
 // MARK: - Pointer
 
 private final class PointerModel: ObservableObject {
-    @Published var mood: Overlay.Mood = .offline
-    @Published var level: CGFloat = 0
+    @Published var feedback = Overlay.Feedback(ready: false, hearing: false, stage: .idle, acting: false)
+    @Published var levels: [CGFloat] = [0, 0, 0, 0]
+
+    func push(_ level: CGFloat) {
+        levels = Array(levels.dropFirst()) + [level]
+    }
 }
 
 private struct PointerView: View {
     @ObservedObject var model: PointerModel
 
     private var colors: [Color] {
-        switch model.mood {
+        switch model.feedback.mood {
         case .offline: return [Color(white: 0.62), Color(white: 0.42)]
         case .listening: return [Brand.cyan, Brand.blue]
         case .hearing: return [Color(red: 0.35, green: 0.95, blue: 0.75), Brand.cyan]
@@ -216,50 +254,55 @@ private struct PointerView: View {
                 .overlay(PointerShape().stroke(.white, style: StrokeStyle(lineWidth: 1.75, lineJoin: .round)))
                 .frame(width: 19, height: 19)
                 .shadow(color: .black.opacity(0.28), radius: 2.5, y: 1.5)
-                .shadow(color: colors[1].opacity(model.mood == .offline ? 0 : 0.55), radius: 7)
+                .shadow(color: colors[1].opacity(model.feedback.mood == .offline ? 0 : 0.55), radius: 7)
                 .offset(x: 14, y: 10)
-            Group {
-                if model.mood == .hearing { LevelBars(level: model.level) }
-                if model.mood == .working { Spinner(color: colors[0]) }
+            if model.feedback.bars {
+                LevelBars(levels: model.levels)
+                    .opacity(model.feedback.mood == .listening ? 0.72 : 1)
+                    .offset(x: 35, y: 23)
+                    .transition(.opacity)
             }
-            .offset(x: 35, y: 23)
-            .transition(.scale(scale: 0.4).combined(with: .opacity))
+            if model.feedback.mood == .working {
+                Spinner(color: Brand.violet)
+                    .offset(x: 38, y: model.feedback.bars ? 3 : 23)
+                    .transition(.opacity)
+            }
         }
         .frame(width: 72, height: 48, alignment: .topLeading)
-        .animation(.spring(duration: 0.28), value: model.mood)
+        .animation(.easeOut(duration: 0.12), value: model.feedback)
     }
 }
 
 private struct LevelBars: View {
-    let level: CGFloat
-    private let weights: [CGFloat] = [0.55, 1, 0.75, 0.45]
+    let levels: [CGFloat]
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(weights.indices, id: \.self) { i in
-                Capsule().fill(.white).frame(width: 2.5, height: 3 + 10 * level * weights[i])
+            ForEach(levels.indices, id: \.self) { i in
+                Capsule().fill(.white).frame(width: 2.5, height: 2 + 12 * levels[i])
             }
         }
         .frame(width: 24, height: 17)
         .background(Capsule().fill(.black.opacity(0.62)))
-        .animation(.easeOut(duration: 0.1), value: level)
+        .animation(.linear(duration: 0.035), value: levels)
     }
 }
 
 private struct Spinner: View {
     let color: Color
-    @State private var turning = false
 
     var body: some View {
-        Circle()
-            .trim(from: 0, to: 0.7)
-            .stroke(.white, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-            .frame(width: 9, height: 9)
-            .rotationEffect(.degrees(turning ? 360 : 0))
-            .animation(.linear(duration: 0.8).repeatForever(autoreverses: false), value: turning)
-            .padding(4)
-            .background(Circle().fill(color))
-            .onAppear { turning = true }
+        TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
+            let cycle = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.8)
+            Circle()
+                .trim(from: 0, to: 0.72)
+                .stroke(.white, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .frame(width: 10, height: 10)
+                .rotationEffect(.degrees(cycle * 450))
+                .transaction { $0.animation = nil }
+                .padding(4)
+                .background(Circle().fill(color))
+        }
     }
 }
 

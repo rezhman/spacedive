@@ -7,6 +7,8 @@ final class Computer {
     /// model pressing Esc from the user pressing it.
     nonisolated static let eventTag: Int64 = 0x5D1E
 
+    private(set) var mousePath = MousePath()
+    weak var overlay: Overlay?
     private let source = CGEventSource(stateID: .privateState)
     private var isHoldingMouse = false
     private var heldKeys: [String] = []
@@ -23,16 +25,26 @@ final class Computer {
     func move(to target: CGPoint) async throws {
         let start = Screen.pointer
         let distance = hypot(target.x - start.x, target.y - start.y)
-        // What is dragged, and what it is dragged over, need some time to notice.
-        let duration = min(0.2, distance / 5000) + (isHoldingMouse ? 0.2 : 0)
+        guard distance > 0 else { return }
+        let motion = CursorMotion(distance)
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let duration = reduced && !isHoldingMouse ? min(0.12, motion.duration) : motion.duration
+        let trail = distance >= 200 && !reduced ? GenieTrail(from: start, to: target, motion: motion) : nil
+        defer {
+            overlay?.trackMovement(nil)
+            trail?.finish()
+        }
         let began = ProcessInfo.processInfo.systemUptime
         var progress = 0.0
         while progress < 1 {
             try Task.checkCancellation()
             progress = duration > 0 ? min(1, (ProcessInfo.processInfo.systemUptime - began) / duration) : 1
-            let eased = progress * progress * (3 - 2 * progress)
+            let eased = motion.fraction(progress)
             let point = CGPoint(x: start.x + (target.x - start.x) * eased, y: start.y + (target.y - start.y) * eased)
-            postMouse(isHoldingMouse ? .leftMouseDragged : .mouseMoved, at: progress < 1 ? point : target, button: .left)
+            let location = progress < 1 ? point : target
+            postMouse(isHoldingMouse ? .leftMouseDragged : .mouseMoved, at: location, button: .left)
+            overlay?.trackMovement(location)
+            trail?.update(progress)
             if progress < 1 { try await pause(0.008) }
         }
     }
@@ -76,6 +88,7 @@ final class Computer {
     private static func upType(_ b: CGMouseButton) -> CGEventType { b == .left ? .leftMouseUp : b == .right ? .rightMouseUp : .otherMouseUp }
 
     private func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton, clicks: Int = 1) {
+        mousePath.record(point, at: ProcessInfo.processInfo.systemUptime)
         let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
         if type != .mouseMoved { event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks)) }
         post(event, flags: heldFlags)

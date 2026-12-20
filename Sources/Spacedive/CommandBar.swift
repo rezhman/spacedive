@@ -10,21 +10,49 @@ final class HotKey {
 
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
-    private let action: () -> Void
+    private let id: UInt32
+    private let action: (Bool) -> Void
+    private var down = false
 
-    /// Option+Shift+Space. Nil when another app has it.
-    init?(_ action: @escaping () -> Void) {
+    convenience init?(_ action: @escaping () -> Void) {
+        self.init(id: 1, code: kVK_Space, modifiers: optionKey | shiftKey) { if $0 { action() } }
+    }
+
+    static var oneDown: Bool {
+        CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_ANSI_1))
+    }
+
+    static func talk(_ action: @escaping (Bool) -> Void) -> HotKey? {
+        HotKey(id: 2, code: kVK_ANSI_1, modifiers: cmdKey, action: action)
+    }
+
+    private init?(id: UInt32, code: Int, modifiers: Int, action: @escaping (Bool) -> Void) {
+        self.id = id
         self.action = action
-        var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, context in
-            guard let context else { return noErr }
-            Unmanaged<HotKey>.fromOpaque(context).takeUnretainedValue().action()
-            return noErr
-        }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), &handler)
-        let id = EventHotKeyID(signature: 0x5350_4456, id: 1) // "SPDV"
-        guard RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey | shiftKey), id, GetApplicationEventTarget(), 0, &hotKey) == noErr else {
-            return nil
+        var events = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
         }
+        let target = GetApplicationEventTarget()
+        let result = InstallEventHandler(target, { _, event, context in
+            guard let context, let event else { return OSStatus(eventNotHandledErr) }
+            let key = Unmanaged<HotKey>.fromOpaque(context).takeUnretainedValue()
+            var token = EventHotKeyID()
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                    EventParamType(typeEventHotKeyID), nil,
+                                    MemoryLayout<EventHotKeyID>.size, nil, &token) == noErr,
+                  token.signature == 0x5350_4456, token.id == key.id else {
+                return OSStatus(eventNotHandledErr)
+            }
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            if pressed != key.down {
+                key.down = pressed
+                key.action(pressed)
+            }
+            return noErr
+        }, 2, &events, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        let token = EventHotKeyID(signature: 0x5350_4456, id: id)
+        guard result == noErr,
+              RegisterEventHotKey(UInt32(code), UInt32(modifiers), token, target, 0, &hotKey) == noErr else { return nil }
     }
 
     deinit {
@@ -94,7 +122,9 @@ struct CommandBarView: View {
 
     private var hint: String {
         switch agent.phase {
-        case .ready: return micOn ? "The mic is on, so you can also just talk." : "The mic is off. Replies appear as text under the pointer."
+        case .ready:
+            if agent.holdToTalk && micOn { return "Hold ⌘1 to speak. Release to send." }
+            return micOn ? "The mic is on, so you can also just talk." : "The mic is off. Replies appear as text under the pointer."
         case .connecting: return "Connecting… You can already type."
         case .failed(let message): return message
         case .off, .disconnected: return "Press Return to connect."

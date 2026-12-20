@@ -29,17 +29,79 @@ enum Voice: String, CaseIterable {
 }
 
 /// User preferences. The API key lives in the Keychain, everything else in UserDefaults.
-enum Settings {
-    private static let defaults = UserDefaults.standard
+enum SpeechLanguage: String, CaseIterable {
+    case russian = "ru"
+    case english = "en"
+    case ukrainian = "uk"
+    case automatic = "auto"
 
-    static func registerDefaults() {
-        defaults.register(defaults: ["voiceOutput": true])
+    var code: String? { self == .automatic ? nil : rawValue }
+
+    var title: String {
+        switch self {
+        case .russian: return "Русский"
+        case .english: return "English"
+        case .ukrainian: return "Українська"
+        case .automatic: return "Авто"
+        }
+    }
+}
+
+enum Transcriber: String, CaseIterable {
+    case whisper = "Whisper Tiny"
+    case cloud = "gpt-4o-mini-transcribe"
+}
+
+enum Planner: String, CaseIterable {
+    case llama = "llama.cpp"
+    case gemini = "Gemini Live"
+    case astra = "GPT-6.3 Astra · medium"
+    case sol = "GPT-6.2 Sol · medium"
+    case luna = "GPT-6 Luna"
+
+    var defaultID: String {
+        switch self {
+        case .llama: return "llama.cpp"
+        case .gemini: return LiveClient.model
+        case .astra: return "gpt-6.3-astra"
+        case .sol: return "gpt-6.2-sol"
+        case .luna: return "gpt-6-luna"
+        }
+    }
+    var modelID: String { UserDefaults.standard.string(forKey: defaultID) ?? defaultID }
+    var account: String { self == .gemini ? "gemini-api-key" : "openai-api-key" }
+}
+
+enum Settings {
+    static var planner: Planner {
+        defaults.string(forKey: "planner").flatMap(Planner.init) ?? .gemini
     }
 
-    /// On: Spacedive speaks. Off: it stays silent and its words appear under the cursor.
-    static var voiceOutput: Bool {
-        get { defaults.bool(forKey: "voiceOutput") }
-        set { defaults.set(newValue, forKey: "voiceOutput") }
+    private static let defaults = UserDefaults.standard
+
+    static var holdToTalk: Bool {
+        get { defaults.object(forKey: "holdToTalk") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "holdToTalk") }
+    }
+
+    static var speechLanguage: SpeechLanguage {
+        get { defaults.string(forKey: "speechLanguage").flatMap(SpeechLanguage.init) ?? .russian }
+        set { defaults.set(newValue.rawValue, forKey: "speechLanguage") }
+    }
+
+    static var transcriber: Transcriber {
+        get { defaults.string(forKey: "transcriber").flatMap(Transcriber.init) ?? (planner == .llama ? .whisper : .cloud) }
+        set { defaults.set(newValue.rawValue, forKey: "transcriber") }
+    }
+
+    static var llamaPort: UInt16 {
+        get { UInt16(exactly: defaults.integer(forKey: "llamaPort")).flatMap { $0 == 0 ? nil : $0 } ?? 8080 }
+        set { defaults.set(Int(newValue), forKey: "llamaPort") }
+    }
+
+    static var vision: Bool {
+        get { defaults.object(forKey: "llamaVision") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "llamaVision") }
     }
 
     static var voice: Voice {
@@ -56,35 +118,52 @@ enum Settings {
 
     // MARK: API key
 
-    private static let keyQuery: [String: Any] = [
+    private static func keyQuery(_ provider: Planner) -> [String: Any] { [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "com.spacedive.app",
-        kSecAttrAccount as String: "gemini-api-key",
-    ]
+        kSecAttrAccount as String: provider.account,
+    ] }
 
     /// Cached so a rebuilt (re-signed) app asks for Keychain access at most once per launch.
-    private static var cachedKey: String?
+    private static var cachedKeys: [String: String] = [:]
 
     static var apiKey: String? {
-        if let cachedKey { return cachedKey }
-        var query = keyQuery
+        if planner == .llama && transcriber == .whisper { return nil }
+        return key(for: planner)
+    }
+
+    static var configured: Bool { (planner == .llama && transcriber == .whisper) || apiKey != nil }
+
+    static func key(for provider: Planner) -> String? {
+        if let key = cachedKeys[provider.account] { return key }
+        var query = keyQuery(provider)
         query[kSecReturnData as String] = true
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data,
               let key = String(data: data, encoding: .utf8), !key.isEmpty
         else { return nil }
-        cachedKey = key
+        cachedKeys[provider.account] = key
         return key
     }
 
-    static func saveAPIKey(_ key: String) -> Bool {
-        SecItemDelete(keyQuery as CFDictionary)
-        var item = keyQuery
-        item[kSecValueData as String] = Data(key.utf8)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { return false }
-        cachedKey = key
+    static func select(_ provider: Planner, id: String) {
+        defaults.set(id, forKey: provider.defaultID)
+        defaults.set(provider.rawValue, forKey: "planner")
+    }
+
+    static func saveAPIKey(_ key: String, provider: Planner) -> Bool {
+        let query = keyQuery(provider)
+        let values = [kSecValueData as String: Data(key.utf8)]
+        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query
+            item[kSecValueData as String] = Data(key.utf8)
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { return false }
+        cachedKeys[provider.account] = key
         return true
     }
 }

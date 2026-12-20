@@ -24,7 +24,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var phaseWatcher: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Settings.registerDefaults()
         NSApp.mainMenu = Self.editMenu()
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -54,17 +53,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Key, then permissions, then just the cursor.
     private func begin() {
-        guard Settings.apiKey != nil else { return askForKey() }
+        guard Settings.configured else { return askForKey() }
         guard Permissions.allGranted else { return askForPermissions() }
         setup.close()
         agent.start(announce: settingUp)
         settingUp = false
     }
 
-    private func askForKey(error: String? = nil) {
+    private func askForKey(error: String? = nil, speech: Transcriber? = nil) {
         settingUp = true
         bar.close()
-        setup.show(APIKeyView(initialError: error) { [weak self] in self?.begin() })
+        setup.show(APIKeyView(initialError: error, speech: speech ?? Settings.transcriber) { [weak self] in self?.begin() })
     }
 
     private func askForPermissions() {
@@ -84,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleBar() {
         guard !bar.isOpen else { return bar.close() }
-        guard Settings.apiKey != nil, Permissions.allGranted else { return begin() }
+        guard Settings.configured, Permissions.allGranted else { return begin() }
         panel.close()
         agent.pauseForTyping()
         bar.open(CommandBarView(agent: agent, connect: { [weak self] in self?.agent.start() }, submit: { [weak self] text in
@@ -107,10 +106,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         panel.open(PanelView(agent: agent,
                              changeKey: closing { [weak self] in self?.askForKey() },
+                             changeSpeech: { [weak self] speech in
+                                 self?.panel.close()
+                                 self?.askForKey(speech: speech)
+                             },
                              fixPermissions: closing { [weak self] in self?.askForPermissions() },
                              connect: { [weak self] in
                                  // Setup opens its own window; the panel would sit on top of it.
-                                 if Settings.apiKey == nil || !Permissions.allGranted { self?.panel.close() }
+                                 if !Settings.configured || !Permissions.allGranted { self?.panel.close() }
                                  self?.begin()
                              },
                              type: { [weak self] in self?.toggleBar() }),

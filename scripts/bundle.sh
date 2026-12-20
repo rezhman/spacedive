@@ -17,6 +17,7 @@ done
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/Spacedive"
+cp scripts/spacedive_skydive.png "$app/Contents/Resources/"
 cp scripts/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp scripts/Info.plist "$app/Contents/Info.plist"
 

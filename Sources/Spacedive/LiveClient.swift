@@ -92,11 +92,18 @@ final class LiveClient: NSObject {
     var onEvent: ((LiveEvent) -> Void)?
     private(set) var isReady = false
 
+    private(set) var planner: OpenAIPlanner?
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
     private var finished = false
 
     func connect(apiKey: String, output: OutputModality, voice: Voice, tools: [[String: Any]], resumeHandle: String?) {
+        if Settings.planner != .gemini {
+            planner = OpenAIPlanner(key: apiKey, provider: Settings.planner) { [weak self] in self?.onEvent?($0) }
+            isReady = true
+            onEvent?(.ready)
+            return
+        }
         var url = URLComponents(string: Self.endpoint)!
         url.queryItems = [URLQueryItem(name: "key", value: apiKey)]
 
@@ -154,6 +161,7 @@ final class LiveClient: NSObject {
     // MARK: Sending
 
     func sendAudio(_ pcm16k: Data) {
+        if let planner { if planner.pcm.count < 32000 * 120 { planner.pcm.append(pcm16k) }; return }
         sendRealtime(["audio": ["mimeType": "audio/pcm;rate=16000", "data": pcm16k.base64EncodedString()]])
     }
 
@@ -171,19 +179,23 @@ final class LiveClient: NSObject {
     }
 
     func sendText(_ text: String) {
+        if let planner { planner.start(text); return }
         sendRealtime(["text": text])
     }
 
     /// Tells the server the mic went quiet, so it finishes the turn and stops waiting for audio.
     func endAudioStream() {
+        if let planner { planner.voice(); return }
         sendRealtime(["audioStreamEnd": true])
     }
 
     func sendFrame(_ jpeg: Data) {
+        if let planner { planner.frame = jpeg; return }
         sendRealtime(["video": ["mimeType": "image/jpeg", "data": jpeg.base64EncodedString()]])
     }
 
     func sendToolResponses(_ responses: [ToolResponse]) {
+        if let planner { planner.resume(responses); return }
         guard isReady else { return }
         send(["toolResponse": ["functionResponses": responses.map(\.json)]])
     }
@@ -202,6 +214,8 @@ final class LiveClient: NSObject {
 
     /// Closes quietly: no .closed event.
     func close() {
+        planner?.cancel()
+        planner = nil
         onEvent = nil
         finished = true
         isReady = false

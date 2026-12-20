@@ -111,9 +111,24 @@ private struct PrimaryButton: ButtonStyle {
 
 struct APIKeyView: View {
     var initialError: String?
+    @State var speech: Transcriber
+    @State private var language = Settings.speechLanguage
     let onSaved: () -> Void
-
+    @State private var port = String(Settings.llamaPort)
+    @State private var vision = Settings.vision
+    @State private var status = ""
+    @State private var saving: Task<Void, Never>?
+    private var needsKey: Bool { provider != .llama || speech == .cloud }
+    private var disclosure: String {
+        if provider == .gemini { return "Gemini Live receives audio, commands and screen images." }
+        let audio = speech == .cloud ? "Audio goes to OpenAI." : "Whisper Tiny runs on this Mac after the first download."
+        let destination = provider == .llama ? "local llama-server" : "OpenAI"
+        return audio + " Commands and " + (provider == .llama && !vision ? "tool results" : "screenshots") + " go to " + destination + "."
+    }
+    @State private var provider = Settings.planner
+    @State private var modelID = Settings.planner.modelID
     @State private var key = ""
+    private var candidateKey: String { trimmed.isEmpty ? Settings.key(for: provider) ?? "" : trimmed }
     @State private var error: String?
     @State private var checking = false
     @FocusState private var focused: Bool
@@ -121,26 +136,58 @@ struct APIKeyView: View {
     private var trimmed: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        SetupPage(title: "Meet Spacedive", subtitle: "Talk to your Mac and it does the work.\nConnect your Gemini API key to begin.") {
+        SetupPage(title: "Meet Spacedive", subtitle: disclosure) {
             VStack(spacing: 12) {
-                HStack(spacing: 9) {
-                    Image(systemName: "key.fill").foregroundStyle(.secondary)
-                    SecureField("Paste your Gemini API key", text: $key)
-                        .textFieldStyle(.plain)
-                        .focused($focused)
-                        .onSubmit(save)
-                    if key.isEmpty {
-                        Button("Paste") { key = NSPasteboard.general.string(forType: .string) ?? "" }
-                            .buttonStyle(.plain).font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.blue)
+                Picker("Model", selection: $provider) {
+                    ForEach(Planner.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .disabled(checking)
+                .onChange(of: provider) { old, new in
+                    if old.account != new.account { key = "" }
+                    if new == .llama { speech = .whisper }
+                    modelID = new == .llama && new.modelID == new.defaultID ? "" : new.modelID
+                    error = nil
+                }
+                if provider != .gemini {
+                    if provider == .llama {
+                        HStack {
+                            Text("127.0.0.1")
+                            TextField("Port", text: $port).frame(width: 65)
+                            TextField("Model ID (auto)", text: $modelID)
+                        }
+                        Toggle("Send screenshots to vision model", isOn: $vision)
+                    } else {
+                        TextField("OpenAI model ID", text: $modelID)
+                    }
+                    Picker("Speech recognition", selection: $speech) {
+                        ForEach(Transcriber.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Picker("Speech language", selection: $language) {
+                        ForEach(SpeechLanguage.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
                 }
-                .font(.system(size: 13))
-                .padding(.horizontal, 13)
-                .frame(height: 42)
-                .background {
-                    let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    shape.fill(.background).overlay(shape.strokeBorder(focused ? AnyShapeStyle(Brand.blue) : AnyShapeStyle(.primary.opacity(0.13)), lineWidth: focused ? 1.5 : 1))
+                if needsKey {
+                    if provider == .llama { Text("OpenAI key for transcription only").font(.caption) }
+                    HStack(spacing: 9) {
+                        Image(systemName: "key.fill").foregroundStyle(.secondary)
+                        SecureField(Settings.key(for: provider) == nil ? "Paste API key" : "Use saved key or paste another", text: $key)
+                            .textFieldStyle(.plain)
+                            .focused($focused)
+                            .onSubmit(save)
+                        if key.isEmpty {
+                            Button("Paste") { key = NSPasteboard.general.string(forType: .string) ?? "" }
+                                .buttonStyle(.plain).font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.blue)
+                        }
+                    }
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 13)
+                    .frame(height: 42)
+                    .background {
+                        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        shape.fill(.background).overlay(shape.strokeBorder(focused ? AnyShapeStyle(Brand.blue) : AnyShapeStyle(.primary.opacity(0.13)), lineWidth: focused ? 1.5 : 1))
+                    }
                 }
+                if checking { Text(status).font(.caption) }
                 if let message = error ?? initialError {
                     Label(message, systemImage: "exclamationmark.circle.fill")
                         .font(.system(size: 12)).foregroundStyle(.red)
@@ -151,32 +198,68 @@ struct APIKeyView: View {
                 }
                 .buttonStyle(PrimaryButton())
                 .keyboardShortcut(.defaultAction)
-                .disabled(trimmed.isEmpty || checking)
-                HStack(spacing: 5) {
-                    Image(systemName: "lock.fill").font(.system(size: 9))
-                    Text("Kept in your Keychain.")
-                    Link("Get a key", destination: URL(string: "https://aistudio.google.com/apikey")!).foregroundStyle(Brand.blue)
+                .disabled((needsKey && candidateKey.isEmpty) || checking)
+                if needsKey {
+                    HStack(spacing: 5) {
+                        Image(systemName: "lock.fill").font(.system(size: 9))
+                        Text("Kept in your Keychain.")
+                        Link("Get a key", destination: URL(string: provider == .gemini ? "https://aistudio.google.com/apikey" : "https://platform.openai.com/api-keys")!).foregroundStyle(Brand.blue)
+                    }
+                    .font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 4)
                 }
-                .font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 4)
             }
+            .disabled(checking)
         }
-        .onAppear { focused = true }
+        .onAppear { focused = needsKey }
+        .onDisappear { saving?.cancel() }
     }
 
     private func save() {
-        guard !trimmed.isEmpty, !checking else { return }
+        guard !checking else { return }
+        let candidate = needsKey ? candidateKey : ""
+        guard !needsKey || !candidate.isEmpty else { return }
         checking = true
+        status = "Checking model…"
         error = nil
-        let candidate = trimmed
-        Task {
-            let problem = await LiveClient.checkKey(candidate)
-            checking = false
-            if let problem {
-                error = problem
-            } else if Settings.saveAPIKey(candidate) {
+        saving = Task {
+            defer { checking = false }
+            do {
+                var id = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+                let number = UInt16(port) ?? 0
+                // Changing only the recognizer should not require a live planning server.
+                let unchanged = provider == Settings.planner && id == provider.modelID &&
+                    (provider != .llama || number == Settings.llamaPort) && key.isEmpty && Settings.configured
+                if unchanged && provider != .gemini && (speech != Settings.transcriber || language != Settings.speechLanguage) {
+                    status = "Changing speech recognition…"
+                } else if provider == .llama {
+                    guard number > 0 else { throw ActionError("Use a port between 1 and 65535.") }
+                    id = try await LlamaServer(port: number, model: id, vision: vision).discover()
+                } else if provider == .gemini {
+                    if let problem = await LiveClient.checkKey(candidate) { throw ActionError(problem) }
+                } else {
+                    guard !id.isEmpty else { throw ActionError("Enter an OpenAI model ID.") }
+                    if let problem = await OpenAIPlanner.check(candidate, id: id) { throw ActionError(problem) }
+                }
+                if provider != .gemini && speech == .whisper {
+                    status = "Preparing Whisper Tiny · First use downloads the model…"
+                    try await WhisperTiny.shared.prepare()
+                }
+                guard !Task.isCancelled else { return }
+                if needsKey && !trimmed.isEmpty && !Settings.saveAPIKey(candidate, provider: provider) {
+                    throw ActionError("Couldn't save the key to the Keychain.")
+                }
+                if provider == .llama {
+                    Settings.llamaPort = number
+                    Settings.vision = vision
+                }
+                if provider != .gemini {
+                    Settings.transcriber = speech
+                    Settings.speechLanguage = language
+                }
+                Settings.select(provider, id: id)
                 onSaved()
-            } else {
-                error = "Couldn't save the key to the Keychain."
+            } catch {
+                self.error = status + " " + error.localizedDescription
             }
         }
     }
